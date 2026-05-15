@@ -2,6 +2,14 @@
 """
 Complete RAG (Retrieval-Augmented Generation) Implementation
 ────────────────────────────────────────────────────────────────────
+TRUE RAG: Retrieves context from vector DB and generates answers using LLM
+
+This file demonstrates a complete RAG pipeline:
+1. Retrieve relevant chunks from ChromaDB (semantic search)
+2. Augment the prompt with retrieved context
+3. Generate answer using Llama 3.2 via Ollama
+
+Compatible with the database created by tools/index_pdfs.py
 """
 
 import logging
@@ -23,6 +31,8 @@ logger = logging.getLogger("rag-system")
 # Configuration
 # ═══════════════════════════════════════════════════════════════════
 
+OLLAMA_API_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:1b")  # Set via OLLAMA_MODEL env var
 
 class RAGSystem:
     """Complete RAG system with retrieval and generation"""
@@ -45,6 +55,7 @@ class RAGSystem:
         self.connect_to_database()
 
     def connect_to_database(self):
+        """Connect to the existing ChromaDB persistent database"""
         logger.info(f"Connecting to ChromaDB at {self.chroma_path}...")
 
         # VALIDATION: Check if database directory exists on disk
@@ -54,6 +65,9 @@ class RAGSystem:
             logger.error("Please run 'python tools/index_pdfs.py' first to create the database.")
             raise FileNotFoundError(f"ChromaDB not found at {self.chroma_path}")
 
+        # CONNECT: Use PersistentClient to connect to the disk-based database
+        # This is the same client type used by index_pdfs.py, ensuring compatibility
+        # PersistentClient reads from disk, while Client() would be in-memory only
         self.chroma_client = PersistentClient(
             path=str(self.chroma_path),
             settings=Settings(),
@@ -62,6 +76,9 @@ class RAGSystem:
         )
 
         try:
+            # GET COLLECTION: Access the existing collection (don't create new one)
+            # This will fail if the collection doesn't exist, which is intentional
+            self.collection = self.chroma_client.get_collection(name=self.collection_name)
 
             # VERIFY: Get collection info to confirm it has data
             collection_data = self.collection.get()
@@ -77,10 +94,30 @@ class RAGSystem:
 
     def retrieve(self, query: str, max_results: int = 3) -> List[Dict]:
         """
+        STEP 1: RETRIEVE relevant chunks from vector database.
+
+        This is the 'R' in RAG - finding relevant context.
+
+        Parameters:
+        -----------
+        query : str
+            The user's question
+        max_results : int
+            Maximum number of chunks to retrieve
+
+        Returns:
+        --------
+        List[Dict]
+            List of relevant chunks with metadata
         """
         try:
             logger.info(f"[RETRIEVE] Searching for relevant context...")
 
+            # SEMANTIC SEARCH: Query ChromaDB using vector similarity
+            # ChromaDB automatically:
+            # 1. Converts the query text to a vector using the embedding model
+            # 2. Compares it to all stored vectors using cosine similarity
+            # 3. Returns the N most similar chunks
             results = self.collection.query(
                 query_texts=[query],              # User's question
                 n_results=max_results,            # How many chunks to retrieve
@@ -97,6 +134,10 @@ class RAGSystem:
                     metadata = results['metadatas'][0][i]   # Source file, page, etc.
                     distance = results['distances'][0][i]   # Cosine distance (lower = more similar)
 
+                    # CONVERT DISTANCE TO SCORE: Make it more intuitive
+                    # Distance: 0 = identical, higher = less similar
+                    # Score: 1.0 = perfect match, lower = less relevant
+                    score = 1.0 / (1.0 + distance)
 
                     # Store all information about this chunk
                     retrieved_chunks.append({
@@ -117,29 +158,94 @@ class RAGSystem:
 
     def build_prompt(self, query: str, context_chunks: List[Dict]) -> str:
         """
+        STEP 2: AUGMENT - Build a prompt with retrieved context.
+
+        This is the 'A' in RAG - augmenting the prompt with relevant information.
+
+        Parameters:
+        -----------
+        query : str
+            User's original question
+        context_chunks : List[Dict]
+            Retrieved chunks from vector database
+
+        Returns:
+        --------
+        str
+            Prompt with context for the LLM
         """
         logger.info("[AUGMENT] Building prompt with context...")
 
+        # BUILD CONTEXT SECTION: Combine all retrieved chunks into one text block
+        # Each chunk includes source information for citation
+        context_text = ""
+        for i, chunk in enumerate(context_chunks, 1):
+            # Add a header for each chunk showing where it came from
+            context_text += f"\n--- Context {i} (Source: {chunk['source']}, Page: {chunk['page']}) ---\n"
+            # Add the actual content from the PDF
+            context_text += chunk['content']
+            context_text += "\n"
 
         # BUILD FULL PROMPT: Create instructions + context + question for the LLM
         # This is the "Augmentation" step - we're augmenting the user's question
         # with relevant information from our knowledge base
+        prompt = f"""You are a helpful assistant answering questions based on the provided documentation.
+
+CONTEXT FROM DOCUMENTATION:
+{context_text}
+
+USER QUESTION:
+{query}
+
+INSTRUCTIONS:
+- Answer based ONLY on the context provided above
+- Provide a complete, comprehensive answer that includes ALL relevant information from the context
+- Be specific and cite which document/page the information comes from
+- If the context does NOT contain enough information to answer the question, respond with: "I don't have enough information in the provided documentation to answer this question."
+- IMPORTANT: Do not include both an answer AND the "I don't have enough information" message - provide only one or the other
+
+ANSWER:"""
 
         return prompt
 
     def generate(self, prompt: str) -> str:
         """
+        STEP 3: GENERATE - Get answer from LLM using Ollama.
+
+        This is the 'G' in RAG - generating the final answer.
+
+        Parameters:
+        -----------
+        prompt : str
+            The augmented prompt with context
+
+        Returns:
+        --------
+        str
+            Generated answer from the LLM
         """
         logger.info("[GENERATE] Querying Llama 3.2 via Ollama...")
 
         try:
             # PREPARE LLM REQUEST: Configure how the model should generate the answer
             payload = {
+                "model": OLLAMA_MODEL,        # Which model to use (llama3.2)
+                "prompt": prompt,              # The augmented prompt with context
+                "stream": False,               # Get complete response at once (not word-by-word)
+                "options": {
+                    "temperature": 0.3,        # Lower = more focused/deterministic (0-1 scale)
+                    "top_p": 0.9,              # Nucleus sampling threshold
+                    "max_tokens": 500          # Limit answer length
                 }
             }
 
             # SEND REQUEST: Call Ollama's HTTP API
             # Ollama must be running locally (ollama serve)
+            response = requests.post(
+                OLLAMA_API_URL,
+                json=payload,
+                timeout=120  # 120 second timeout (LLM generation can be slow)
+            )
 
             # PROCESS RESPONSE: Extract the generated answer
             if response.status_code == 200:
@@ -168,14 +274,35 @@ class RAGSystem:
 
     def query(self, question: str, max_context_chunks: int = 3, show_sources: bool = True) -> Dict:
         """
+        Complete RAG pipeline: Retrieve → Augment → Generate
+
+        This combines all three steps of RAG to answer a question.
+
+        Parameters:
+        -----------
+        question : str
+            User's question
+        max_context_chunks : int
+            How many chunks to retrieve as context
+        show_sources : bool
+            Whether to return source information
+
+        Returns:
+        --------
+        Dict
+            Answer and metadata
         """
         logger.info("="*60)
         logger.info(f"RAG Query: {question}")
         logger.info("="*60)
 
         # ═══════════════════════════════════════════════════════════════
+        # RAG PIPELINE: Three steps to answer the question
         # ═══════════════════════════════════════════════════════════════
 
+        # STEP 1: RETRIEVE - Find relevant chunks from vector database
+        # This uses semantic similarity to find the most relevant content
+        context_chunks = self.retrieve(question, max_results=max_context_chunks)
 
         # EARLY EXIT: If no relevant content found, return immediately
         if not context_chunks:
@@ -185,7 +312,20 @@ class RAGSystem:
                 "context_used": []
             }
 
+        # STEP 2: AUGMENT - Build prompt with retrieved context
+        # This adds the relevant chunks to the prompt as context
+        prompt = self.build_prompt(question, context_chunks)
 
+        # DEBUG: Show what the LLM actually sees
+        print("\n" + "="*60)
+        print("DEBUG: PROMPT SENT TO LLM")
+        print("="*60)
+        print(prompt)
+        print("="*60 + "\n")
+
+   # STEP 3: GENERATE - Get answer from LLM
+        # The LLM reads the context and generates a grounded answer
+        answer = self.generate(prompt)
 
         # PREPARE RESPONSE: Package the answer with source citations
         response = {
@@ -254,6 +394,8 @@ if __name__ == "__main__":
         # INITIALIZE: Connect to database and validate setup
         # ═══════════════════════════════════════════════════════════════
 
+        # Create RAG system instance and connect to ChromaDB
+        rag = RAGSystem(chroma_path="./chroma_db", collection_name="pdf_documents")
 
         # Display knowledge base statistics
         stats = rag.get_statistics()
@@ -325,6 +467,9 @@ if __name__ == "__main__":
             if not question:
                 continue
 
+            # PROCESS QUERY: Run through full RAG pipeline
+            # This will: 1) Retrieve context, 2) Augment prompt, 3) Generate answer
+            result = rag.query(question, max_context_chunks=3)
 
             # DISPLAY ANSWER: Show the LLM-generated response
             print("\n" + "="*60)
